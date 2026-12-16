@@ -1,0 +1,8 @@
+{
+  "name": "wingsuit-browse",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Freefall safety gate, modes, instant grammar and telemetry on top of OpenCode browse MCP",
+  "scripts": { "test": "node --test gate.test.mjs instant.test.mjs" }
+}

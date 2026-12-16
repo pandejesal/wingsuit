@@ -1,0 +1,138 @@
+# freefall.windows.toml.example -- Windows example config for freefall-win.
+#
+# TRUSTED LOCATIONS ONLY -- put this file in one of these places:
+#   1. %USERPROFILE%\.config\freefall\config.toml   (auto-loaded user config)
+#      PowerShell, from the fork root C:\Users\DELL\freefall-win:
+#        New-Item -ItemType Directory -Force "$env:USERPROFILE\.config\freefall" | Out-Null
+#        Copy-Item .\freefall.windows.toml.example "$env:USERPROFILE\.config\freefall\config.toml" -Force
+#   2. Any path passed explicitly with --config <path> (run / doctor / bench), e.g.
+#        & ".\.venv\Scripts\python.exe" -m freefall.cli doctor --config <path>
+#
+# WARNING -- .\freefall.toml in the repo root (the working directory) is UNTRUSTED
+# (src/freefall/config.py CWD_CONFIG_UNTRUSTED). It is still auto-loaded, and
+# provider / display / dry_run survive, but decider, [keys] / key_envs and
+# [base_urls] -- plus risk_check, risk_threshold, risk_timeout_s, confirmations,
+# pointer, dexter_url, dexter_allow_cleartext and codex_bin -- are dropped with a
+# warning. Do not rely on a repo-root copy for those settings.
+#
+# Lookup order, later wins (load_config): built-in defaults < user config
+# < ./freefall.toml < FREEFALL_* env vars < CLI flags. Only the trusted
+# locations above keep full trust; environment variables always apply.
+#
+# API keys are NEVER stored in this file. Config only names the env var holding a key.
+# For the active OpenRouter provider below, set the key in PowerShell (never here):
+#   $env:OPENROUTER_API_KEY = "<your key>"        (this shell only; children inherit it)
+# Persistent per-user alternative (applies to NEW shells/processes only -- restart
+# your shell and OpenCode afterwards so they pick it up; avoid setx):
+#   [Environment]::SetEnvironmentVariable("OPENROUTER_API_KEY", "<your key>", "User")
+# Ollama (commented below), the local decider, and fake:demo need no key.
+# Any non-table field can also be overridden as FREEFALL_<FIELD>, e.g.
+# FREEFALL_PROVIDER, FREEFALL_DECIDER, FREEFALL_DISPLAY, FREEFALL_DRY_RUN, FREEFALL_MAX_TURNS.
+# A provider base URL can be overridden as FREEFALL_<VENDOR>_BASE_URL
+# (vendor upper-cased, "-" -> "_"), e.g. FREEFALL_OLLAMA_BASE_URL=http://127.0.0.1:11434/v1
+
+# --- Active defaults (flat keys; TOML tables such as [keys] must stay at the end) ---
+
+# Planner provider, "vendor:model". Default below is the upstream default and
+# needs OPENROUTER_API_KEY in the environment. Replace the model after the colon
+# with any OpenRouter model you have access to.
+provider = "openrouter:google/gemini-3.1-flash-lite"
+
+# Safety decider, set explicitly to "local": fully offline, no API key needed.
+# The upstream default "openai:gpt-6-luna" would need a second key (OPENAI_API_KEY).
+# CLI `run`/`serve` fall back to "local" when the decider key is missing, but the
+# MCP/session path has no such rewrite -- so set "local" here for hybrid/MCP use.
+decider = "local"
+
+# Dry-run is the default everywhere: commands are printed/gated, nothing is injected.
+dry_run = true
+
+# Display to capture, 1-based (1 = first display). 0 = display under the cursor.
+# Run `python -m freefall.cli doctor` to see the displays enumerated on this machine.
+display = 1
+
+# Capture sizing (upstream defaults shown; mss downscales on CPU, so keep max_edge modest).
+max_edge = 1280
+fps = 4.0
+jpeg_quality = 70
+
+# Capture backend has NO TOML field -- it is the CLI flag --capture-backend
+# (choices: auto | sck | mss, default auto). On Windows "auto" resolves to "mss"
+# and captures the whole selected display; "sck" is macOS-only and is rejected.
+# Example: python -m freefall.cli run --capture-backend mss --text "..."
+
+# --- Provider alternatives (commented; uncomment ONE provider line at a time) ---
+
+# Local Ollama, no API key. Pull the model first and use the exact name from
+# `ollama list` (example: ollama pull llama3.2-vision):
+# provider = "ollama:llama3.2-vision"
+# Built-in default base URL is http://localhost:11434/v1; if you override it
+# (commented [base_urls] at the end), prefer http://127.0.0.1:11434/v1.
+
+# Offline demo / smoke test, no key and no network. Dry-run only: the CLI refuses
+# --live with the fake provider because it does not look at the screen.
+# provider = "fake:demo"
+
+# PHASE-2 / NOT functional on Windows v1 -- do not uncomment on Windows yet:
+# provider = "chatgpt:<model>"   # runs your own Codex CLI; Windows support is phase-2
+
+# --- Optional fields (commented; names/defaults are from src/freefall/config.py) ---
+
+# change_threshold = 1.5    # mean abs diff (0..255) that counts as a changed frame
+# heartbeat_s = 2.0         # keep a frame at least this often even if unchanged
+# ring_size = 8
+# Never set the macOS-only bundle-id exclusion list on Windows (nor --exclude-app):
+# a non-empty value raises in capture/backends.py ("Windows captures the entire
+# selected display"). Simply omit that setting entirely on Windows.
+
+# max_turns = 6
+# max_seconds = 120.0
+# max_tokens = 600
+# frames_per_turn = 1
+# app_response_timeout_s = 1.5
+# coordinate_space = "auto" # auto (per provider) | pixels | norm1000
+
+# risk_threshold = 0.6      # at/above this risk score, confirmation is required
+# risk_timeout_s = 2.5
+# risk_check = "mutating"   # "mutating" | "off"
+# confirmations = true      # ask before send/delete/pay/credential actions
+
+# stt = "openai:gpt-4o-mini-transcribe"  # only used with --voice/--voice-file; needs OPENAI_API_KEY
+# partial_every_s = 1.0
+
+# pointer = ""              # "" = off; "dexter" enables the optional pointer lane
+# dexter_url = ""
+# pointer_max_seconds = 20.0
+# pointer_max_presses = 2
+# pointer_guard_box = ""
+# dexter_allow_cleartext = false
+
+# live_provider = "gemini-live:gemini-4-live"                 # only for live voice mode
+# grounder = "gemini-computer-use:gemini-3.5-flash-lite"      # "" = no grounder
+# live_silence_ms = 300
+
+# codex_bin = ""            # absolute path to a trusted codex binary, trusted config only
+# codex_effort = "low"
+
+# Absolute paths are recommended for both dirs (replace <you>); the built-in
+# defaults are runs_dir = "runs" (relative to the working directory) and
+# data_dir = %USERPROFILE%\.freefall.
+# runs_dir = "C:\\Users\\<you>\\freefall-win\\runs"
+# log_sessions = false
+# data_dir = "C:\\Users\\<you>\\.freefall"
+# NOTE: the server control file is ALWAYS %USERPROFILE%\.freefall\control-<port>.json
+# (server/__init__.py socket_path() hardcodes Path.home() / ".freefall"), regardless
+# of data_dir. Changing data_dir only relocates e.g. tasks.sqlite, not that file.
+
+# --- Tables (keep at end of file; values are env var NAMES / URLs, never secrets) ---
+
+# [keys]
+# openrouter = "OPENROUTER_API_KEY"   # already the built-in default; shown for clarity
+#
+# [base_urls]
+# Prefer http://127.0.0.1 over http://localhost for local servers (built-in
+# defaults still use localhost). Uncomment only to change a default:
+# ollama = "http://127.0.0.1:11434/v1"
+# lmstudio = "http://127.0.0.1:1234/v1"
+# Cleartext http:// to a non-loopback host is refused unless
+# FREEFALL_ALLOW_CLEARTEXT_BASE_URL=1 is set in the environment.

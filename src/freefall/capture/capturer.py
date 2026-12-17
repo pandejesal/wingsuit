@@ -183,9 +183,9 @@ class Capturer:
         return hwnd, left, top, right, bottom
 
     def _occlusion_points(self, left: int, top: int, right: int, bottom: int) -> list[tuple[int, int]]:
-        """Probe points for the occlusion check: the center, then 25% and 75%
-        along the shorter axis (the other coordinate stays centered), each
-        clamped inside the rect.
+        """Probe points for the occlusion check: the center plus the 25%/75%
+        points on each axis (a cross of five samples), each clamped inside
+        the rect.
 
         Residual risk: point sampling can still miss an overlay that covers
         only part of the window between probes; per-window GraphicsCapture is
@@ -193,14 +193,9 @@ class Capturer:
         """
         width, height = right - left, bottom - top
         cx, cy = left + width // 2, top + height // 2
-        points = [(cx, cy)]
-        if width <= height:
-            for x in (left + width // 4, left + (3 * width) // 4):
-                points.append((min(max(x, left), right - 1), cy))
-        else:
-            for y in (top + height // 4, top + (3 * height) // 4):
-                points.append((cx, min(max(y, top), bottom - 1)))
-        return points
+        xs = [min(max(left + width // 4, left), right - 1), min(max(left + (3 * width) // 4, left), right - 1)]
+        ys = [min(max(top + height // 4, top), bottom - 1), min(max(top + (3 * height) // 4, top), bottom - 1)]
+        return [(cx, cy), (xs[0], cy), (xs[1], cy), (cx, ys[0]), (cx, ys[1])]
 
     def _is_topmost_at_center(self, hwnd: int, left: int, top: int, right: int, bottom: int) -> bool:
         """Occlusion check: every probe point must resolve to the target root.

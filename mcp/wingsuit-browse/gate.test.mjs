@@ -82,3 +82,12 @@ test("guide and read-only refuse mutations; observe passes", () => {
   assert.equal(modeAllowsAction("dry-run").allowed, true)
   assert.equal(modeAllowsAction("live").allowed, true)
 })
+
+test("search exemption no longer hides irreversible words in the selector", () => {
+  // Verifier finding: any target containing "search" skipped the selector arm.
+  assert.equal(classify({ action: "click", selector: "button.search-delete-account" }).verdict, "confirm")
+  assert.equal(classify({ action: "click", selector: "#search-pay-now", label: "Go" }).verdict, "confirm")
+  assert.equal(classify({ action: "click", selector: "form#search button[type=submit]", submit: true }).verdict, "allow")
+  // Unlabeled submit on a non-search target is unknown, so it confirms.
+  assert.equal(classify({ action: "click", selector: "input[name=q]", submit: true }).verdict, "confirm")
+})

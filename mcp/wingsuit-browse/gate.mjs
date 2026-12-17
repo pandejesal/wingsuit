@@ -79,7 +79,11 @@ export function classify(action) {
     if (IRREVERSIBLE_LABEL.test(label)) {
       return { verdict: "confirm", reason: "target label reads as send/delete/pay/publish (irreversible)" }
     }
-    if (!searchTarget && IRREVERSIBLE_TARGET.test(normalizeTarget(target))) {
+    // Search exemption applies only to the bare submit arm below: an
+    // irreversible word in the selector still confirms even next to "search"
+    // ("search-delete-account"). IRREVERSIBLE_TARGET can never match the word
+    // "search" itself, so a genuine search control stays allowed.
+    if (IRREVERSIBLE_TARGET.test(normalizeTarget(target))) {
       return { verdict: "confirm", reason: "target selector/role addresses an irreversible control (pay/checkout/delete/send/...)" }
     }
   }

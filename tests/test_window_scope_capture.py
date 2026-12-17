@@ -177,7 +177,7 @@ def test_scoped_capture_uses_mss_window_with_rect(monkeypatch):
     assert make_calls == [{"prefer": "mss-window", "exclude": [], "rect": dict(GRAB_RECT)}]
     assert backend.region_grabs[0][0] == GRAB_RECT
     assert backend.grabs == []  # never a whole-display grab
-    assert checked == [(200, 100), (200, 75), (200, 125)]
+    assert checked == [(200, 100), (150, 100), (250, 100), (200, 75), (200, 125)]
 
 
 def test_target_window_rect_cfg_scopes_without_title(monkeypatch):
@@ -297,12 +297,11 @@ def test_unscoped_never_consults_windows_enum(monkeypatch):
 # ------------------------------------------------- multi-point occlusion (#6)
 
 
-def test_occlusion_points_center_then_insets_on_shorter_axis():
+def test_occlusion_points_center_then_cross():
     cap = _capturer()
-    # Wider than tall: probes run along y at the center x.
-    assert cap._occlusion_points(100, 50, 300, 150) == [(200, 100), (200, 75), (200, 125)]
-    # Taller than wide: probes run along x at the center y.
-    assert cap._occlusion_points(0, 0, 100, 400) == [(50, 200), (25, 200), (75, 200)]
+    # Cross of five samples: center first, then 25%/75% on each axis.
+    assert cap._occlusion_points(100, 50, 300, 150) == [(200, 100), (150, 100), (250, 100), (200, 75), (200, 125)]
+    assert cap._occlusion_points(0, 0, 100, 400) == [(50, 200), (25, 200), (75, 200), (50, 100), (50, 300)]
     # Tiny rect: every probe stays clamped inside [left, right-1] x [top, bottom-1].
     for x, y in cap._occlusion_points(5, 5, 6, 7):
         assert 5 <= x <= 5 and 5 <= y <= 6
@@ -318,7 +317,7 @@ def test_multi_point_occlusion_rejects_foreign_probe():
     backend = FakeBackend()
     cap = _capturer(backend=backend, provider=lambda: TARGET, checker=checker)
     assert cap.capture_once() is None
-    assert calls == [(200, 100), (200, 75), (200, 125)]
+    assert calls == [(200, 100), (150, 100), (250, 100), (200, 75), (200, 125)]
     assert cap.stats["occluded"] == 1
     assert backend.region_grabs == []
 
@@ -333,7 +332,7 @@ def test_multi_point_occlusion_all_match_keeps_frame():
     cap = _capturer(provider=lambda: TARGET, checker=checker)
     frame = cap.capture_once()
     assert frame is not None
-    assert calls == [(200, 100), (200, 75), (200, 125)]
+    assert calls == [(200, 100), (150, 100), (250, 100), (200, 75), (200, 125)]
 
 
 def test_multi_point_checker_exception_at_inset_fails_closed():

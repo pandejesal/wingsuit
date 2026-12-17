@@ -302,8 +302,8 @@ def test_capturer_window_mode_stamps_synthetic_display():
     cap = make_capturer(backend=backend, provider=lambda: TARGET, checker=checker)
     frame = cap.capture_once()
     assert frame is not None
-    # Center first, then 25%/75% along the shorter axis (multi-point occlusion).
-    assert centers == [(200, 100), (200, 75), (200, 125)]
+    # Center first, then the 25%/75% cross on both axes (multi-point occlusion).
+    assert centers == [(200, 100), (150, 100), (250, 100), (200, 75), (200, 125)]
     assert frame.display.x == 100 and frame.display.y == 50
     assert frame.display.width_pt == 200 and frame.display.height_pt == 100
     assert frame.display.scale == 1.0

@@ -24,6 +24,7 @@ import { matchInstant } from "./instant.mjs"
 const KEY = "wingsuit-browse"
 const DEFAULTS = { tab: null, mode: "dry-run", lastScroll: null }
 const RUNLOG = path.join(os.homedir(), ".config", "opencode", "state", "google-bridge", "wingsuit-browse-runs.jsonl")
+const SHOT_DIR = path.join(os.homedir(), ".config", "opencode", "state", "google-bridge", "wingsuit-browse")
 const run = promisify(execFile)
 
 // Call any browse CLI tool with a JSON argument object (browse <tool> --json).
@@ -45,9 +46,43 @@ function telemetry(entry) {
   } catch { /* telemetry never breaks a tool call */ }
 }
 
-function requireTab(input) {
-  const tab = input.tab ?? state().tab
-  if (tab === null || tab === undefined) throw new Error("No tab yet: call ws_open with a URL first (or pass tab).")
+// --- Tab lifecycle: the managed tab can go stale (the user, idle cleanup or a
+// crash closed it). Every requireTab verifies it against the browse tabs list
+// and forgets it on a miss, instead of failing every later call with a ghost id.
+async function listTabs() {
+  const out = await browse.tabs({ action: "list" })
+  const data = out?.data ?? out
+  if (Array.isArray(data?.tabs)) return data.tabs
+  if (Array.isArray(data)) return data
+  return null
+}
+
+function tabKey(t) {
+  // A tab can be addressed by its numeric id or a chosen string id
+  // ("work-mail"); match the managed value against BOTH or a valid tab
+  // stored under a chosen id would be pruned (verifier finding).
+  return [t?.tab, t?.id].filter((v) => v !== undefined && v !== null).map(String)
+}
+
+async function pruneManagedTab() {
+  const s = state()
+  if (s.tab === null || s.tab === undefined) return { tab: null, pruned: false }
+  let open
+  try { open = await listTabs() } catch { return { tab: s.tab, pruned: false } } // relay down: keep
+  if (open === null) return { tab: s.tab, pruned: false }
+  if (open.some((t) => tabKey(t).includes(String(s.tab)))) return { tab: s.tab, pruned: false }
+  setState({ tab: null })
+  telemetry({ tool: "tab-prune", stale_tab: s.tab, ms: 0 })
+  return { tab: null, pruned: true, stale: s.tab }
+}
+
+async function requireTab(input) {
+  const managed = await pruneManagedTab()
+  const tab = input.tab ?? managed.tab
+  if (tab === null || tab === undefined) {
+    const stale = managed.pruned ? ` Managed tab ${managed.stale} is gone (not in the browse tabs list) and was cleared.` : ""
+    throw new Error(`No tab yet: call ws_open with a URL first (or pass tab).${stale}`)
+  }
   return tab
 }
 
@@ -55,7 +90,7 @@ function requireTab(input) {
 // confirm verdict without confirm:true: stop and ask (re-call with confirm).
 async function act(input) {
   const t0 = Date.now()
-  const tab = requireTab(input)
+  const tab = await requireTab(input)
   const s = state()
   const verdict = classify(input)
   const gate = modeAllowsAction(s.mode, { mutating: true })
@@ -95,6 +130,72 @@ function describe(input) {
   else if (input.action === "press") extra = ` ${input.key}`
   else if (input.action === "scroll") extra = ` deltaY=${input.deltaY ?? 0}`
   return `${input.action}${target}${extra}`
+}
+
+// Mode discipline for the expanded browser surface: the same refusals as
+// ws_act (guide/read-only never mutate, dry-run plans without running), with
+// telemetry under each tool's own name. `run` performs the real browse call.
+async function gated(tool, input, { mutating = true, tab, wouldRun = "", run }) {
+  const t0 = Date.now()
+  const s = state()
+  const gate = modeAllowsAction(s.mode, { mutating })
+  if (!gate.allowed) {
+    telemetry({ tool, mode: s.mode, verdict: "refused-mode", ms: Date.now() - t0 })
+    return { ok: false, refused: true, mode: s.mode, reason: gate.reason, hint: "ws_observe is still available. Use ws_set_mode to change mode." }
+  }
+  if (mutating && s.mode === "dry-run") {
+    telemetry({ tool, mode: s.mode, verdict: "dry-run", dry_run: true, ms: Date.now() - t0 })
+    return { ok: true, dry_run: true, would_run: wouldRun, verdict: "allow", reason: "dry-run posts nothing", hint: "Looks right? ws_set_mode live, then re-call." }
+  }
+  try {
+    const result = await run()
+    telemetry({ tool, mode: s.mode, verdict: "executed", ...(tab !== undefined && tab !== null ? { tab } : {}), ms: Date.now() - t0 })
+    return { ok: true, mode: s.mode, ...(tab !== undefined && tab !== null ? { tab } : {}), ...(wouldRun ? { executed: wouldRun } : {}), result }
+  } catch (err) {
+    telemetry({ tool, mode: s.mode, verdict: "error", reason: err.message, ms: Date.now() - t0 })
+    return { ok: false, mode: s.mode, reason: `${tool} failed: ${err.message}` }
+  }
+}
+
+function payload(out) {
+  return out?.data ?? out?.raw ?? null
+}
+
+// Screenshots: the browse CLI only writes images inside its file roots
+// (default: the temp dir), so capture there, move the file into the state dir,
+// and return only its path and size — never inline base64.
+async function saveScreenshot(input) {
+  const t0 = Date.now()
+  const tab = await requireTab(input)
+  const tmpDir = path.join(os.tmpdir(), "opencode", "wingsuit-browse")
+  const name = `shot-${Date.now()}-${process.pid}.png`
+  const tmpPath = path.join(tmpDir, name)
+  fs.mkdirSync(tmpDir, { recursive: true })
+  const args = { tab, path: tmpPath }
+  if (input.fullPage) args.fullPage = true
+  if (input.ref) args.ref = input.ref
+  if (input.selector) args.selector = input.selector
+  if (input.labels) args.labels = true
+  let out
+  try { out = await browse.screenshot(args) }
+  catch (err) {
+    telemetry({ tool: "ws_screenshot", mode: state().mode, tab, verdict: "error", ms: Date.now() - t0 })
+    return { ok: false, mode: state().mode, tab, reason: `screenshot failed: ${err.message}` }
+  }
+  if (!fs.existsSync(tmpPath)) {
+    telemetry({ tool: "ws_screenshot", mode: state().mode, tab, verdict: "no-file", ms: Date.now() - t0 })
+    return { ok: false, mode: state().mode, tab, reason: "browse did not save a screenshot file (no inline image is ever returned)" }
+  }
+  fs.mkdirSync(SHOT_DIR, { recursive: true })
+  const finalPath = path.join(SHOT_DIR, name)
+  try { fs.renameSync(tmpPath, finalPath) }
+  catch { fs.copyFileSync(tmpPath, finalPath); fs.unlinkSync(tmpPath) }
+  const bytes = fs.statSync(finalPath).size
+  const data = out?.data ?? {}
+  const labels = Array.isArray(data) ? data : Array.isArray(data.labels) ? data.labels : null
+  const meta = Array.isArray(data) ? {} : data
+  telemetry({ tool: "ws_screenshot", mode: state().mode, tab, bytes, ms: Date.now() - t0 })
+  return { ok: true, mode: state().mode, tab, path: finalPath, bytes, width: meta.width ?? null, height: meta.height ?? null, format: meta.format ?? "png", ...(labels ? { labels } : {}) }
 }
 
 // --- Desktop tools (ws_desktop_*): same gate + modes, Freefall brain over
@@ -424,15 +525,24 @@ const tools = [
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     handler: async () => {
       const relay = await browse.status()
+      const managed = await pruneManagedTab()
       const runs = fs.existsSync(RUNLOG) ? fs.readFileSync(RUNLOG, "utf8").trim().split("\n").filter(Boolean).length : 0
-      return jsonResult({ ok: relay.connected, mode: state().mode, tab: state().tab, runs_logged: runs, browsers: relay.extension?.browsers ?? null, nextStep: relay.nextStep ?? null })
+      return jsonResult({ ok: relay.connected, mode: state().mode, tab: managed.tab, ...(managed.pruned ? { cleared_stale_tab: managed.stale } : {}), runs_logged: runs, browsers: relay.extension?.browsers ?? null, nextStep: relay.nextStep ?? null })
     },
   },
   {
     name: "ws_set_mode",
     description: "Switch mode: dry-run (plan only, posts nothing — the default), live (gated actions really run), guide (never acts, explain only), read-only (observe only).",
     inputSchema: { type: "object", properties: { mode: { type: "string", enum: MODES } }, required: ["mode"], additionalProperties: false },
-    handler: async (input) => jsonResult({ ok: true, ...setState({ mode: input.mode }) }),
+    handler: async (input) => {
+      // The input schema's enum is not enforced by the server (only the MCP
+      // client validates it), so validate here: an unknown mode used to act
+      // exactly like live (verifier-proved bypass).
+      if (!MODES.includes(input.mode)) {
+        return jsonResult({ ok: false, reason: `unknown mode ${JSON.stringify(input.mode)}; one of ${MODES.join(", ")}` })
+      }
+      return jsonResult({ ok: true, ...setState({ mode: input.mode }) })
+    },
   },
   {
     name: "ws_open",
@@ -450,7 +560,7 @@ const tools = [
     inputSchema: { type: "object", properties: { tab: actProps.tab, find: { type: "string", description: "Only lines containing this text." }, interactive: { type: "boolean" } }, additionalProperties: false },
     handler: async (input) => {
       const t0 = Date.now()
-      const tab = requireTab(input)
+      const tab = await requireTab(input)
       const args = { tab }
       if (input.find) args.find = input.find
       if (input.interactive) args.interactive = true
@@ -520,6 +630,182 @@ const tools = [
     handler: async () => {
       telemetry({ tool: "ws_stop", mode: "dry-run", ms: 0 })
       return jsonResult({ ok: true, ...setState({ mode: "dry-run" }) })
+    },
+  },
+  {
+    name: "ws_tabs",
+    description: "List, open or close browser tabs through browse. list is always allowed (every agent tab and lent tab with its group and options); new and close are mutations and follow the same mode gate as ws_act (dry-run plans, guide/read-only refuse, live runs). new opens a background tab (keepOpen) and makes it the managed tab; close closes tab, several tabs, or a whole group and forgets the managed tab when it was among them.",
+    inputSchema: { type: "object", properties: {
+      action: { type: "string", enum: ["list", "new", "close"], description: "What to do: list tabs, open a new one, or close tabs." },
+      tab: actProps.tab,
+      tabs: { type: "array", items: { type: ["number", "string"] }, description: "For close: several tabs by id." },
+      group: { type: "string", description: "new: group label. list: only that group. close: every tab opened with that group." },
+      url: { type: "string", description: "For new: the URL to open (else about:blank)." },
+      id: { type: "string", description: "For new: a chosen tab id like work-mail." },
+    }, required: ["action"], additionalProperties: false },
+    handler: async (input) => {
+      if (input.action === "list") {
+        const t0 = Date.now()
+        const out = await browse.tabs({ action: "list", ...(input.group ? { group: input.group } : {}) })
+        telemetry({ tool: "ws_tabs", action: "list", mode: state().mode, ms: Date.now() - t0 })
+        return jsonResult({ ok: true, mode: state().mode, tabs: out?.data?.tabs ?? out?.data ?? out?.raw ?? null })
+      }
+      if (input.action === "new") {
+        const wouldRun = `tabs new${input.url ? ` ${input.url}` : ""}${input.id ? ` id=${input.id}` : ""}${input.group ? ` group=${input.group}` : ""}`
+        return jsonResult(await gated("ws_tabs", input, {
+          mutating: true,
+          wouldRun,
+          run: async () => {
+            const args = { action: "new", keepOpen: true }
+            if (input.url) args.url = input.url
+            if (input.id) args.id = input.id
+            if (input.group) args.group = input.group
+            const out = await browse.tabs(args)
+            const tab = out?.tab ?? out?.data?.tab ?? null
+            if (tab !== null) setState({ tab })
+            return out?.data ?? { tab }
+          },
+        }))
+      }
+      if (input.action !== "close") {
+        return jsonResult({ ok: false, mode: state().mode, reason: `unknown tabs action: ${input.action}` })
+      }
+      const needsTab = !input.tabs && !input.group
+      const tab = needsTab ? await requireTab(input) : (input.tab ?? state().tab)
+      const target = input.group ? `group=${input.group}` : input.tabs ? `tabs=${input.tabs.join(",")}` : `tab=${tab}`
+      return jsonResult(await gated("ws_tabs", input, {
+        mutating: true,
+        tab,
+        wouldRun: `tabs close ${target}`,
+        run: async () => {
+          const args = { action: "close" }
+          if (input.group) args.group = input.group
+          else if (input.tabs) args.tabs = input.tabs
+          else args.tab = tab
+          const out = await browse.tabs(args)
+          const closed = (out?.data?.closed ?? []).map(String)
+          const managed = state().tab
+          if (managed !== null && managed !== undefined && closed.includes(String(managed))) setState({ tab: null })
+          return out?.data ?? out?.raw ?? null
+        },
+      }))
+    },
+  },
+  {
+    name: "ws_close",
+    description: "Close the managed (or given) tab through browse and clear the managed-tab state. Mutation: dry-run plans, guide/read-only refuse, live closes.",
+    inputSchema: { type: "object", properties: { tab: actProps.tab }, additionalProperties: false },
+    handler: async (input) => {
+      const tab = await requireTab(input)
+      return jsonResult(await gated("ws_close", input, {
+        mutating: true,
+        tab,
+        wouldRun: `tabs close tab=${tab}`,
+        run: async () => {
+          const out = await browse.close(tab)
+          const managed = state().tab
+          if (managed !== null && managed !== undefined && String(managed) === String(tab)) setState({ tab: null })
+          return out?.data ?? out?.raw ?? { closed: [tab] }
+        },
+      }))
+    },
+  },
+  {
+    name: "ws_screenshot",
+    description: "Capture the managed tab as an image file (viewport by default; fullPage, a snapshot ref, a selector, or labels for numbered interactive elements) and return its path in the state dir plus bytes/width/height. Always allowed. Never returns inline base64.",
+    inputSchema: { type: "object", properties: { tab: actProps.tab, fullPage: { type: "boolean" }, ref: { type: "string", description: "Snapshot ref of the element to capture, e.g. e12." }, selector: { type: "string", description: "Selector of the element to capture." }, labels: { type: "boolean", description: "Number visible interactive elements on the image and return the list." } }, additionalProperties: false },
+    handler: async (input) => jsonResult(await saveScreenshot(input)),
+  },
+  {
+    name: "ws_wait_for",
+    description: "Wait until conditions hold (all of them): text appears (text) or disappears (textGone), the url matches (substring/glob//regex/), a ref/selector reaches state (visible/hidden/attached/detached), or simply sleep. Always allowed. timeout is milliseconds (default 10000).",
+    inputSchema: { type: "object", properties: { tab: actProps.tab, text: { type: "string" }, textGone: { type: "string" }, url: { type: "string", description: "Substring, glob (* and **), or /regex/flags." }, selector: { type: "string" }, state: { type: "string", enum: ["visible", "hidden", "attached", "detached"] }, timeout: { type: "integer", minimum: 0, description: "Milliseconds to wait (default 10000)." } }, additionalProperties: false },
+    handler: async (input) => {
+      const tab = await requireTab(input)
+      const args = { tab }
+      for (const k of ["text", "textGone", "url", "selector", "state", "timeout"]) if (input[k] !== undefined) args[k] = input[k]
+      const timeout = input.timeout ?? 10000
+      return jsonResult(await gated("ws_wait_for", input, {
+        mutating: false,
+        tab,
+        run: async () => payload(await browse.waitFor(args, timeout + 20000)),
+      }))
+    },
+  },
+  {
+    name: "ws_network",
+    description: "Capture a tab's network traffic: start (optional urlFilter/resourceTypes/methods/bodies/maxDurationMs), status (counters), stop (every exchange), cancel (discard). status is always allowed; start/stop/cancel follow the mode gate (dry-run plans, guide/read-only refuse, live runs). Exchanges come back already redacted by browse (auth/API-key headers, cookies, secret-named fields).",
+    inputSchema: { type: "object", properties: {
+      tab: actProps.tab,
+      action: { type: "string", enum: ["start", "status", "stop", "cancel"] },
+      urlFilter: { type: "string", description: "start: only URLs containing this text." },
+      resourceTypes: { type: "array", items: { type: "string" }, description: "start: e.g. [\"XHR\", \"Fetch\", \"Document\"]." },
+      methods: { type: "array", items: { type: "string" }, description: "start: e.g. [\"POST\"]." },
+      bodies: { type: "boolean", description: "start: capture request/response bodies (browse default true)." },
+      maxDurationMs: { type: "integer", minimum: 1, description: "start: end and discard the capture after this long (default 1800000)." },
+    }, required: ["action"], additionalProperties: false },
+    handler: async (input) => {
+      const tab = await requireTab(input)
+      const args = { tab, action: input.action }
+      for (const k of ["urlFilter", "resourceTypes", "methods", "bodies", "maxDurationMs"]) if (input[k] !== undefined) args[k] = input[k]
+      return jsonResult(await gated("ws_network", input, {
+        mutating: input.action !== "status",
+        tab,
+        wouldRun: `network ${input.action}${input.urlFilter ? ` urlFilter=${input.urlFilter}` : ""}${input.resourceTypes ? ` types=${input.resourceTypes.join(",")}` : ""}${input.methods ? ` methods=${input.methods.join(",")}` : ""}`,
+        run: async () => payload(await browse.network(args)),
+      }))
+    },
+  },
+  {
+    name: "ws_console",
+    description: "Opt-in capture of a tab's own console messages and uncaught errors: start, read (errorsOnly/filter/limit), stop. read is always allowed; start/stop follow the mode gate (dry-run plans, guide/read-only refuse, live runs). Pages can detect the runtime console stream, so stop it when done.",
+    inputSchema: { type: "object", properties: {
+      tab: actProps.tab,
+      action: { type: "string", enum: ["start", "read", "stop"] },
+      errorsOnly: { type: "boolean", description: "read: only console.error/assert and uncaught errors." },
+      filter: { type: "string", description: "read: only entries whose text contains this (case-insensitive)." },
+      limit: { type: "integer", minimum: 1, description: "read: newest entries to return (default 200)." },
+    }, required: ["action"], additionalProperties: false },
+    handler: async (input) => {
+      const tab = await requireTab(input)
+      const args = { tab, action: input.action }
+      for (const k of ["errorsOnly", "filter", "limit"]) if (input[k] !== undefined) args[k] = input[k]
+      return jsonResult(await gated("ws_console", input, {
+        mutating: input.action !== "read",
+        tab,
+        wouldRun: `console ${input.action}${input.filter ? ` filter=${input.filter}` : ""}`,
+        run: async () => payload(await browse.consoleCapture(args)),
+      }))
+    },
+  },
+  {
+    name: "ws_handoff",
+    description: "Ask the user to do something only a person can do in the tab (sign in, 2FA, payment confirmation, a captcha you couldn't clear) and wait for them. Mutation-gated: dry-run plans, guide/read-only refuse, live shows the card and waits up to timeoutSeconds (default 600) for continued/timeout/closed/cancelled. Re-read the page afterwards.",
+    inputSchema: { type: "object", properties: { tab: actProps.tab, message: { type: "string", description: "What the user should do, in one or two plain sentences." }, timeoutSeconds: { type: "integer", minimum: 1, description: "How long to wait (default 600)." } }, required: ["message"], additionalProperties: false },
+    handler: async (input) => {
+      const tab = await requireTab(input)
+      return jsonResult(await gated("ws_handoff", input, {
+        mutating: true,
+        tab,
+        wouldRun: `handoff tab=${tab}: ${String(input.message).slice(0, 120)}`,
+        run: async () => await browse.handoff({ tab, message: input.message, timeoutSeconds: input.timeoutSeconds }),
+      }))
+    },
+  },
+  {
+    name: "ws_dialog",
+    description: "Inspect or answer a JavaScript alert/confirm/prompt: status (always allowed), accept (promptText answers a prompt) or dismiss (mode-gated: dry-run never answers, guide/read-only refuse, live answers). While a dialog is open the page is paused and other tools fail with its message.",
+    inputSchema: { type: "object", properties: { tab: actProps.tab, action: { type: "string", enum: ["status", "accept", "dismiss"] }, promptText: { type: "string", description: "For accept on a prompt() dialog." } }, required: ["action"], additionalProperties: false },
+    handler: async (input) => {
+      const tab = await requireTab(input)
+      const args = { tab, action: input.action }
+      if (input.promptText !== undefined && input.action === "accept") args.promptText = input.promptText
+      return jsonResult(await gated("ws_dialog", input, {
+        mutating: input.action !== "status",
+        tab,
+        wouldRun: `dialog ${input.action}${input.promptText !== undefined && input.action === "accept" ? ` promptText=${JSON.stringify(String(input.promptText).slice(0, 80))}` : ""}`,
+        run: async () => payload(await browse.dialog(args)),
+      }))
     },
   },
   {
@@ -622,6 +908,6 @@ startMcpServer({
   name: "wingsuit-browse",
   version: "0.1.0",
   instructions:
-    "Freefall's safety layer over the browse browser tools, for OpenCode host models (DeepSeek / Muse Ember / any). Default mode is dry-run: ws_act/ws_run report what WOULD run and post nothing. Use ws_status, ws_open, ws_observe (snapshot refs — never guess coordinates), then ws_act with the target's visible label so the gate can catch send/delete/pay/credential actions and ask first. ws_set_mode live to actually act; ws_stop returns to dry-run. ws_instant handles scroll/next-tab/zoom/press/type/open phrases with no planner round-trip. Prefer ref over selector over coordinates. Desktop: ws_desktop_status/ws_desktop_observe/ws_desktop_act/ws_desktop_task/ws_desktop_stop drive the Freefall brain on this Windows desktop through the same mode+gate (dry-run default, frames saved to files never inlined).",
+    "Freefall's safety layer over the browse browser tools, for OpenCode host models (DeepSeek / Muse Ember / any). Default mode is dry-run: ws_act/ws_run report what WOULD run and post nothing. Use ws_status, ws_open, ws_observe (snapshot refs — never guess coordinates), then ws_act with the target's visible label so the gate can catch send/delete/pay/credential actions and ask first. ws_set_mode live to actually act; ws_stop returns to dry-run. ws_instant handles scroll/next-tab/zoom/press/type/open phrases with no planner round-trip. Prefer ref over selector over coordinates. Browser surface: ws_tabs (list/new/close), ws_close, ws_screenshot (file path + size, never inline base64), ws_wait_for, ws_network, ws_console, ws_handoff and ws_dialog. Observing (tabs list, screenshot, wait, network status, console read, dialog status) is always allowed; mutating ones follow the same mode+gate as ws_act and dry-run plans them without running. The managed tab is pruned automatically when it no longer exists; ws_status says so and ws_open keeps it open. Desktop: ws_desktop_status/ws_desktop_observe/ws_desktop_act/ws_desktop_task/ws_desktop_stop drive the Freefall brain on this Windows desktop through the same mode+gate (dry-run default, frames saved to files never inlined).",
   tools,
 })

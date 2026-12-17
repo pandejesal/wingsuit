@@ -182,23 +182,53 @@ class Capturer:
             return None
         return hwnd, left, top, right, bottom
 
+    def _occlusion_points(self, left: int, top: int, right: int, bottom: int) -> list[tuple[int, int]]:
+        """Probe points for the occlusion check: the center, then 25% and 75%
+        along the shorter axis (the other coordinate stays centered), each
+        clamped inside the rect.
+
+        Residual risk: point sampling can still miss an overlay that covers
+        only part of the window between probes; per-window GraphicsCapture is
+        the phase-2 fix (documented in WINDOWS.md).
+        """
+        width, height = right - left, bottom - top
+        cx, cy = left + width // 2, top + height // 2
+        points = [(cx, cy)]
+        if width <= height:
+            for x in (left + width // 4, left + (3 * width) // 4):
+                points.append((min(max(x, left), right - 1), cy))
+        else:
+            for y in (top + height // 4, top + (3 * height) // 4):
+                points.append((cx, min(max(y, top), bottom - 1)))
+        return points
+
     def _is_topmost_at_center(self, hwnd: int, left: int, top: int, right: int, bottom: int) -> bool:
-        cx = left + (right - left) // 2
-        cy = top + (bottom - top) // 2
+        """Occlusion check: every probe point must resolve to the target root.
+
+        Multi-point (improvement #6): the rect center AND two inset points
+        (25%/75% along the shorter axis, clamped inside the rect) must all
+        return ``hwnd`` from the checker. Any mismatch, exception or non-int
+        answer means NO frame (fail-closed, ``stats['occluded']``).
+
+        Residual risk: the checker only samples three points, so an overlay
+        covering part of the window between probes can still be missed;
+        per-window GraphicsCapture is the phase-2 fix (WINDOWS.md).
+        """
         checker = getattr(self, "window_from_point", None)
         if checker is None:
             checker = getattr(self, "topmost_at_point", None)
-        try:
-            found = checker(cx, cy) if checker is not None else window_from_point(cx, cy)
-        except Exception as exc:
-            self._skip("occluded", f"topmost-at-center check failed (fail-closed): {exc}")
-            return False
-        if isinstance(found, bool) or not isinstance(found, int) or int(found) != hwnd:
-            self._skip(
-                "occluded",
-                f"target window {hwnd} is not topmost at rect center ({cx}, {cy}); found {found!r}",
-            )
-            return False
+        for px, py in self._occlusion_points(left, top, right, bottom):
+            try:
+                found = checker(px, py) if checker is not None else window_from_point(px, py)
+            except Exception as exc:
+                self._skip("occluded", f"topmost-at-point check failed (fail-closed): {exc}")
+                return False
+            if isinstance(found, bool) or not isinstance(found, int) or int(found) != hwnd:
+                self._skip(
+                    "occluded",
+                    f"target window {hwnd} is not topmost at ({px}, {py}); found {found!r}",
+                )
+                return False
         return True
 
     def capture_once(self) -> Frame | None:

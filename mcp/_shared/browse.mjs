@@ -80,12 +80,44 @@ export async function close(tab) {
   return await call(["tabs", "close", `--tab=${tab}`], 30000)
 }
 
-export async function handoff({ tab, message, timeoutMs = 300000 }) {
-  const timeoutSeconds = Math.max(10, Math.ceil(timeoutMs / 1000))
-  const payload = JSON.stringify({ message, tab, timeoutSeconds })
+// timeoutSeconds wins when given (the CLI's own unit); timeoutMs is kept for
+// older callers.
+export async function handoff({ tab, message, timeoutMs = 300000, timeoutSeconds }) {
+  const seconds = timeoutSeconds !== undefined ? Math.max(1, timeoutSeconds) : Math.max(10, Math.ceil(timeoutMs / 1000))
+  const payload = JSON.stringify({ message, tab, timeoutSeconds: seconds })
   try {
-    return { ok: true, ...(await call(["handoff", "--json", payload], timeoutSeconds * 1000 + 20000)) }
+    return { ok: true, ...(await call(["handoff", "--json", payload], seconds * 1000 + 20000)) }
   } catch (error) {
     return { ok: false, error: String(error?.message || error) }
   }
+}
+
+// Generic thin wrapper for the rest of the browser surface: every browse tool
+// takes its arguments as one JSON object (browse <tool> --json '<object>').
+export async function tool(name, args = {}, timeoutMs = 120000) {
+  return await call([name, "--json", JSON.stringify(args)], timeoutMs)
+}
+
+export async function tabs(args = {}, timeoutMs = 60000) {
+  return await tool("tabs", args, timeoutMs)
+}
+
+export async function screenshot(args = {}, timeoutMs = 60000) {
+  return await tool("screenshot", args, timeoutMs)
+}
+
+export async function waitFor(args = {}, timeoutMs = 30000) {
+  return await tool("wait_for", args, timeoutMs)
+}
+
+export async function network(args = {}, timeoutMs = 135000) {
+  return await tool("network", args, timeoutMs)
+}
+
+export async function consoleCapture(args = {}, timeoutMs = 60000) {
+  return await tool("console", args, timeoutMs)
+}
+
+export async function dialog(args = {}, timeoutMs = 60000) {
+  return await tool("dialog", args, timeoutMs)
 }

@@ -44,6 +44,24 @@ upstream Freefall, whose brain makes its own provider calls.
 | `ws_set_mode` | `dry-run` (default) / `live` / `guide` / `read-only` |
 | `ws_replay` | Newest telemetry entries (tool, verdict, ms, mode) |
 | `ws_stop` | Killswitch: back to dry-run immediately |
+| `ws_tabs` | List / open / close tabs (`action: list \| new \| close`). `list` is always allowed; `new`/`close` follow the mode gate |
+| `ws_close` | Close the managed (or given) tab and clear the managed-tab state |
+| `ws_screenshot` | Save a PNG of the tab (viewport/full page/ref/selector/labels) into the state dir; returns path + bytes/width/height, never inline base64 |
+| `ws_wait_for` | Wait for text / textGone / url / ref-selector state, or just sleep. Always allowed |
+| `ws_network` | Network capture: `start` / `status` / `stop` / `cancel`. `status` always allowed; the rest are gated. Exchanges are redacted by browse |
+| `ws_console` | Console capture: `start` / `read` / `stop`. `read` always allowed; `start`/`stop` gated |
+| `ws_handoff` | Ask the user to sign in / 2FA / confirm, wait for them (gated like a mutation) |
+| `ws_dialog` | Alert/confirm/prompt: `status` / `accept` / `dismiss`. `status` always allowed; answering is gated |
+
+The managed tab is verified against `browse tabs` by `ws_status` and every
+tool that needs a tab: if it was closed elsewhere it is cleared (and reported),
+instead of failing later calls with a ghost id. `ws_open` opens tabs with
+`keepOpen`, so they are not idle-closed.
+
+Every mutating tool follows the same mode discipline as `ws_act`: `dry-run`
+reports `would_run` and posts nothing, `guide`/`read-only` refuse, `live` runs.
+Observe-type calls (tabs list, screenshot, wait, network status, console read,
+dialog status) are always allowed.
 
 Pass `label` (the snapshot line's visible text, e.g. `Delete recipe`) to
 `ws_act` — the gate reads it for send/delete/pay/publish and credential

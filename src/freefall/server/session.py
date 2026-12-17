@@ -893,15 +893,109 @@ class Session:
             from ..capture.displays import pick_display
             from ..capture.gate import ChangeGate
 
+            cfg = self.cfg
+            # Window-scoped local observe (SPEC C1 + improvement #5): when a
+            # target window is configured -- cfg.target_window_rect (serve) or
+            # the title/app env vars (mcp) -- capture only that window through
+            # the mss-window backend. Fail closed: the provider re-resolves the
+            # window on every grab and returns None once it is gone (no frame),
+            # and a window that cannot be found now is a clear error instead of
+            # a silent whole-display capture. Everything here is getattr/import
+            # guarded, so platforms without the Win32 helpers only ever see it
+            # when scoping was explicitly requested.
+            scope_title = getattr(cfg, "window_title", None) or os.environ.get("FREEFALL_WINDOW_TITLE")
+            scope_app = getattr(cfg, "target_app", None) or os.environ.get("FREEFALL_TARGET_APP")
+            scope_rect = getattr(cfg, "target_window_rect", None)
+            scope_rect = dict(scope_rect) if isinstance(scope_rect, dict) else None
+            capturer_kwargs = {}
+            if scope_rect is not None or scope_title or scope_app:
+
+                def _scope_window():
+                    """The target window dict right now (C2 shape), or None if gone."""
+                    from ..capture import windows_enum
+
+                    find_window = getattr(windows_enum, "find_window", None)
+                    if not callable(find_window):
+                        raise RuntimeError("capture.windows_enum.find_window unavailable in this build")
+                    needle = scope_title or scope_app
+                    win = find_window(title_substr=needle) if needle else None
+                    if (
+                        win is not None
+                        and scope_title
+                        and scope_app
+                        and scope_app.casefold() not in str(win.get("title", "")).casefold()
+                    ):
+                        win = None
+                    if win is None and scope_rect is not None:
+                        list_windows = getattr(windows_enum, "list_windows", None)
+                        for candidate in list_windows() if callable(list_windows) else []:
+                            rect = candidate.get("rect") if isinstance(candidate, dict) else None
+                            if isinstance(rect, dict) and all(
+                                rect.get(k) == scope_rect.get(k) for k in ("left", "top", "right", "bottom")
+                            ):
+                                win = candidate
+                                break
+                    return win
+
+                def _grab_rect(win):
+                    """{left, top, width, height} strict ints from a window dict, or None."""
+                    rect = win.get("rect") if isinstance(win, dict) else None
+                    if not isinstance(rect, dict):
+                        return None
+                    values = {}
+                    for key in ("left", "top", "right", "bottom"):
+                        value = rect.get(key)
+                        if isinstance(value, bool):
+                            return None
+                        if isinstance(value, float) and value.is_integer():
+                            value = int(value)
+                        if not isinstance(value, int):
+                            return None
+                        values[key] = value
+                    width, height = values["right"] - values["left"], values["bottom"] - values["top"]
+                    if width <= 0 or height <= 0:
+                        return None
+                    return {"left": values["left"], "top": values["top"], "width": width, "height": height}
+
+                try:
+                    initial = _scope_window()
+                except Exception as exc:
+                    raise ValueError(
+                        f"window scoping failed ({type(exc).__name__}: {exc}); "
+                        "refusing whole-display capture (fail-closed)"
+                    ) from exc
+                if not initial:
+                    raise ValueError(
+                        f"no window matching {scope_title or scope_app or scope_rect!r}; "
+                        "refusing whole-display capture (fail-closed)"
+                    )
+                initial_rect = _grab_rect(initial) or scope_rect
+                if initial_rect is None:
+                    raise ValueError(
+                        f"window {initial.get('title')!r} has no usable rect; refusing whole-display capture"
+                    )
+
+                def _provide_window():
+                    try:
+                        return _scope_window()
+                    except Exception:
+                        return None  # fail closed: no frame
+
+                backend = make_backend("mss-window", cfg.exclude_bundle_ids, rect=dict(initial_rect))
+                capturer_kwargs["target_window_provider"] = _provide_window
+            else:
+                backend = make_backend("auto", cfg.exclude_bundle_ids)
+
             self.capture = Capturer(
-                make_backend("auto", self.cfg.exclude_bundle_ids),
-                pick_display(self.cfg.display),
+                backend,
+                pick_display(cfg.display),
                 self.clock,
                 self.ring,
-                fps=self.cfg.fps,
-                max_edge=self.cfg.max_edge,
-                jpeg_quality=self.cfg.jpeg_quality,
-                gate=ChangeGate(self.cfg.change_threshold, self.cfg.heartbeat_s),
+                fps=cfg.fps,
+                max_edge=cfg.max_edge,
+                jpeg_quality=cfg.jpeg_quality,
+                gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
+                **capturer_kwargs,
             ).start()
         if self.local and op in ("act", "decide") and not await self.ring.wait_first():
             raise ValueError("no screen frame")

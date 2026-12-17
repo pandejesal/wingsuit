@@ -84,3 +84,8 @@ node --test gate.test.mjs instant.test.mjs desktop.test.mjs
 - Brain: [Freefall](https://github.com/walidboulanouar/freefall) by Walid
   Boulanouar and contributors (MIT). This fork keeps the MIT license.
 - Browser execution: OpenCode's `browse` MCP + extension.
+
+## CI
+
+`.github/workflows/wingsuit.yml` runs the Windows suite on GitHub Actions: the
+brain tests (`pytest tests -q`) and the `wingsuit-browse` MCP tests (`node --test`).
